@@ -102,6 +102,7 @@ class VideoSplitter:
                 # for accurate seeking across segment boundaries
                 cmd = [
                     "ffmpeg",
+                    "-y",
                     *input_args,
                     "-ss", str(starttime),
                     "-t", str(duration),
@@ -114,6 +115,7 @@ class VideoSplitter:
             else:
                 cmd = [
                     "ffmpeg",
+                    "-y",
                     "-ss", str(starttime),
                     "-t", str(duration),
                     *input_args,

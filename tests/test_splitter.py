@@ -87,6 +87,9 @@ class TestBuildFfmpegCmd:
         cmd = vs._build_ffmpeg_cmd(["-i", "video.mp4"], 1.5, 3.0, "out.mp4")
 
         assert cmd[0] == "ffmpeg"
+        # -y so re-cutting over an existing clip overwrites instead of
+        # blocking forever on ffmpeg's hidden "overwrite? [y/N]" prompt
+        assert "-y" in cmd
         assert "-c:v" in cmd
         assert cmd[cmd.index("-c:v") + 1] == "copy"
         assert "-ss" in cmd
@@ -119,6 +122,7 @@ class TestBuildFfmpegCmd:
         input_args = ["-f", "concat", "-safe", "0", "-i", "filelist.txt"]
         cmd = vs._build_ffmpeg_cmd(input_args, 10.0, 5.0, "out.mp4")
 
+        assert "-y" in cmd
         assert "-f" in cmd
         assert "concat" in cmd
         assert "filelist.txt" in cmd
