@@ -4,7 +4,7 @@ A toolkit for splitting game footage into individual play clips with metadata fo
 
 ## What it does
 
-- **Split video into play clips** from a single file or a GoPro multi-file series
+- **Split video into play clips** from a single file, a GoPro multi-file series, or a SnapStudio project
 - **Generate Dartfish metadata** (`.dartclip` files) alongside each clip
 - **Sync multiple camera angles** so the same plays can be cut from different sources
 - **Auto-crop endzone footage** based on motion detection
@@ -94,6 +94,24 @@ GoPro splits long recordings into chapters (`GX01xxxx.MP4`, `GX02xxxx.MP4`, ...)
 > Note: Plays that span a chapter boundary will be silently truncated. See
 > [docs/cross-chapter-plays.md](docs/cross-chapter-plays.md) for the recipe to
 > re-cut them.
+
+### Split from a SnapStudio project
+
+If you marked plays in SnapStudio, it produces a `.snapstudio.json` project file
+next to your continuous video. The tool cuts each play straight from that source,
+naming clips from the play metadata (e.g. `Play_005_O_Pass`).
+
+1. Run `pyfootball` → Option 1 → Option 6: Split from SnapStudio project.
+2. Pick the `.snapstudio.json` file, then an output folder (Cancel = next to the project).
+3. Answer the prompts (naming, which side is your team for O/D/K, `.dartclip` sidecars).
+
+To continue numbering across files (e.g. cutting the 2nd half after a 69-play 1st
+half), enter `70` at the **First play number** prompt.
+
+Alongside the clips, the splitter writes a **`project.snapstudio.json`** that
+re-imports the cut clips back into SnapStudio (the app loads only that exact
+filename). See [docs/snapstudio.md](docs/snapstudio.md) for the metadata mapping
+and details.
 
 ### Sync a second camera angle
 

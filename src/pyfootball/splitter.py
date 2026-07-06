@@ -8,7 +8,9 @@ Dartfish dartclip files. Supports single-file and multi-file (series) modes.
 import os
 import csv
 import glob
+import json
 import re
+import uuid
 import subprocess
 import logging
 import xml.etree.ElementTree as ET
@@ -43,6 +45,9 @@ class VideoSplitter:
             'series_input_mode': 'dartclip',
             'clip_naming': 'auto',
             'encoding_preset': None,  # passed to get_encoding_args; None = DEFAULT_PRESET
+            'team_side': 'Home',  # which side is "us" for SnapStudio O/D/K mapping
+            'play_number_offset': 0,  # added to metadata-derived play numbers
+            'write_snapstudio_project': True,  # emit a perPlay project after split
         }
         if config:
             self.config.update(config)
@@ -146,6 +151,9 @@ class VideoSplitter:
 
         In 'metadata' mode, extracts the play number from the Name field,
         and includes ODK and Play Type. Missing fields become 'X'.
+        The `play_number_offset` config is added to the extracted number so
+        numbering can continue across multiple source files (e.g. 1st/2nd
+        half of a game).
 
         Falls back to auto-numbering if Name has no extractable number.
         """
@@ -157,7 +165,7 @@ class VideoSplitter:
         if not match:
             return f"Play_{clip_number:03d}"
 
-        play_num = int(match.group())
+        play_num = int(match.group()) + self.config['play_number_offset']
         odk = _get_column_value(event, 'ODK', '') or 'X'
         play_type = _get_column_value(event, 'Play Type', '') or 'X'
 
@@ -551,12 +559,396 @@ class VideoSplitter:
         logger.info(f"Finished absolute series: {clips_created} clips in {new_folder_path}")
         return new_folder_path
 
+    # -- SnapStudio project methods --------------------------------------------
+
+    def _map_snapstudio_metadata(self, metadata: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Map a SnapStudio play's `metadata` dict onto the event-dict keys the
+        rest of the pipeline understands (clip naming + dartclip categories).
+
+        ODK is derived from possession/playType: any Kick -> 'K'; possession
+        matching the configured `team_side` -> 'O' (offense); otherwise 'D'.
+        Every remaining metadata field is carried over verbatim so dartclip
+        sidecars (when enabled) stay rich.
+        """
+        mapped: Dict[str, str] = {}
+        play_type = metadata.get('playType')
+        possession = metadata.get('possession')
+
+        if play_type == 'Kick':
+            mapped['ODK'] = 'K'
+        elif possession:
+            team_side = self.config['team_side']
+            mapped['ODK'] = 'O' if possession == team_side else 'D'
+
+        if 'down' in metadata:
+            mapped['Down'] = str(metadata['down'])
+        if 'distance' in metadata:
+            mapped['DIST'] = str(metadata['distance'])
+        if play_type:
+            mapped['Play Type'] = str(play_type)
+        if 'result' in metadata:
+            mapped['RESULT'] = str(metadata['result'])
+
+        handled = {'down', 'distance', 'playType', 'result'}
+        for key, value in metadata.items():
+            if key in handled or value is None:
+                continue
+            mapped.setdefault(key, str(value))
+
+        return mapped
+
+    def _snapstudio_events_for_angle(self, plays: List[Dict[str, Any]],
+                                     angle_id: str) -> List[Dict[str, str]]:
+        """
+        Build the ordered event list for a single angle from a SnapStudio
+        `plays` array. Clip times are in seconds and are converted to the
+        millisecond strings the splitter expects. Plays without a clip for
+        this angle (or with non-positive duration) are skipped.
+        """
+        events = []
+        for play in sorted(plays, key=lambda p: p.get('order', 0)):
+            clip = play.get('clips', {}).get(angle_id)
+            if not clip or 'startTime' not in clip or 'endTime' not in clip:
+                continue
+
+            start_ms = round(float(clip['startTime']) * 1000)
+            duration_ms = round(float(clip['endTime']) * 1000) - start_ms
+            if duration_ms <= 0:
+                logger.warning(
+                    f"Skipping {play.get('label', play.get('id'))} for angle "
+                    f"'{angle_id}': non-positive duration")
+                continue
+
+            # Number from `order` (the canonical, contiguous play sequence),
+            # not `label` -- labels are free display text and can go stale or
+            # duplicate when plays are reordered in the marking app.
+            event = {
+                'Position': str(start_ms),
+                'Duration': str(duration_ms),
+                'Name': f"Play {play.get('order', '')}".strip(),
+            }
+            event.update(self._map_snapstudio_metadata(play.get('metadata', {})))
+            events.append(event)
+
+        return events
+
+    def parse_snapstudio(self, json_path: str) -> Dict[str, Any]:
+        """
+        Parse a SnapStudio `.snapstudio.json` project into per-angle event lists.
+
+        SnapStudio is a JSON play-marking format: one or more continuous source
+        videos (one per camera angle) plus a list of plays carrying football
+        metadata. Each play's clip times are in seconds; they are converted to
+        millisecond strings here.
+
+        Returns:
+            dict with keys 'game_name' (str) and 'angles' (list of dicts, each
+            with 'angle_id', 'label', 'video_path', and 'events').
+        """
+        if not os.path.exists(json_path):
+            raise FileNotFoundError(f"SnapStudio file not found: {json_path}")
+
+        with open(json_path, 'r', encoding='utf-8') as f:
+            project = json.load(f)
+
+        base_dir = os.path.dirname(os.path.abspath(json_path))
+        game_name = (project.get('game', {}) or {}).get('name') \
+            or os.path.splitext(os.path.basename(json_path))[0]
+        plays = project.get('plays', [])
+
+        angles_out = []
+        for angle in project.get('angles', []):
+            angle_id = angle.get('id')
+            label = angle.get('label') or angle_id
+
+            source = next(
+                (s for s in project.get('sources', [])
+                 if s.get('angleId') == angle_id),
+                None,
+            )
+            if source is None or not source.get('name'):
+                logger.warning(f"No source video for angle '{angle_id}'; skipping")
+                continue
+
+            events = self._snapstudio_events_for_angle(plays, angle_id)
+            if not events:
+                logger.warning(f"No clips for angle '{angle_id}'; skipping")
+                continue
+
+            angles_out.append({
+                'angle_id': angle_id,
+                'label': label,
+                'video_path': os.path.join(base_dir, source['name']),
+                'events': events,
+            })
+
+        logger.info(
+            f"Parsed SnapStudio project '{game_name}': {len(angles_out)} angle(s), "
+            f"{sum(len(a['events']) for a in angles_out)} total clips")
+        return {'game_name': game_name, 'angles': angles_out}
+
+    def split_snapstudio(self, json_path: str,
+                         output_folder: Optional[str] = None) -> List[str]:
+        """
+        Split clips from a SnapStudio project file.
+
+        Each angle is cut into its own ``<game> <Angle> Clips`` folder using
+        the shared clip-processing loop, so play numbering lines up across
+        angles (Play_001 is the same play in every angle).
+
+        Args:
+            json_path: Path to the `.snapstudio.json` project file.
+            output_folder: Base output folder. Defaults to the project's own
+                directory.
+
+        Returns:
+            List of folder paths that received clips (one per angle).
+        """
+        parsed = self.parse_snapstudio(json_path)
+        if not parsed['angles']:
+            raise ValueError("No angles with clips found in SnapStudio project")
+
+        if not output_folder:
+            output_folder = os.path.dirname(os.path.abspath(json_path))
+
+        game_name = parsed['game_name']
+        output_folders = []
+
+        for angle in parsed['angles']:
+            video_path = angle['video_path']
+            if not os.path.exists(video_path):
+                logger.warning(
+                    f"Source video not found for angle '{angle['label']}': "
+                    f"{video_path}; skipping")
+                continue
+
+            angle_folder = os.path.join(
+                output_folder, f"{game_name} {angle['label']} Clips")
+            os.makedirs(angle_folder, exist_ok=True)
+
+            logger.info(
+                f"Splitting angle '{angle['label']}' "
+                f"({len(angle['events'])} clips) from "
+                f"{os.path.basename(video_path)}")
+
+            created, _ = self._process_clips(
+                angle['events'], ["-i", video_path], angle_folder,
+                label=angle['label'],
+            )
+            logger.info(
+                f"Finished angle '{angle['label']}': {created} clips "
+                f"in {angle_folder}")
+            output_folders.append(angle_folder)
+
+        if self.config['write_snapstudio_project']:
+            try:
+                project_path = self.write_perplay_project(json_path, output_folder)
+                logger.info(f"Wrote perPlay project: {project_path}")
+            except Exception as e:
+                logger.error(f"Could not write perPlay project: {e}")
+
+        return output_folders
+
+    def _perplay_clips_by_angle(self, project: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """
+        For each angle, compute the per-play clip key/name/duration that
+        `split_snapstudio` produces, keyed by play id. Only plays with a
+        positive-duration clip in that angle are included.
+
+        Returns: ``{angle_id: {play_id: {'key', 'name', 'duration'}}}``.
+        """
+        buffer = self.config['buffer']
+        start_number = self.config['start_number']
+        plays_sorted = sorted(project.get('plays', []),
+                              key=lambda p: p.get('order', 0))
+
+        per_angle: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for angle in project.get('angles', []):
+            angle_id = angle.get('id')
+            idx = 0
+            entries: Dict[str, Dict[str, Any]] = {}
+            for play in plays_sorted:
+                clip = (play.get('clips') or {}).get(angle_id)
+                if not clip or 'startTime' not in clip or 'endTime' not in clip:
+                    continue
+                duration = float(clip['endTime']) - float(clip['startTime'])
+                if duration <= 0:
+                    continue
+                # Recreate the event split_snapstudio names from (number via
+                # `order`, ODK/Play Type via metadata) so names match on disk.
+                event = {'Name': f"Play {play.get('order', '')}".strip()}
+                event.update(
+                    self._map_snapstudio_metadata(play.get('metadata', {}) or {}))
+                name = self._build_clip_name(event, idx + start_number) + '.mp4'
+                # Link via the clip's filename number so keys stay correct when
+                # numbering is offset (e.g. a 2nd half cut as Play_070+).
+                match = re.search(r'\d+', name)
+                key = str(int(match.group())) if match else str(idx + start_number)
+                entries[play.get('id')] = {
+                    'key': key,
+                    'name': name,
+                    'duration': round(duration + buffer, 3),
+                }
+                idx += 1
+            per_angle[angle_id] = entries
+        return per_angle
+
+    def build_perplay_project(self, json_path: str) -> Dict[str, Any]:
+        """
+        Transform a continuous SnapStudio project into a ``perPlay`` project
+        that references the individual clip files produced by
+        `split_snapstudio`.
+
+        Each angle's source becomes ``kind: 'perPlay'`` with a ``clips`` array
+        (id/key/name/duration/fps), every play's clip is rewritten to reference
+        its file by ``clipKey`` with start/end zeroed, and ``game``, ``angles``
+        (with a ``folderName`` matching the split output), and ``annotations``
+        carry through. Clip names match the actual files on disk regardless of
+        the configured naming mode.
+        """
+        if not os.path.exists(json_path):
+            raise FileNotFoundError(f"SnapStudio file not found: {json_path}")
+
+        with open(json_path, 'r', encoding='utf-8') as f:
+            project = json.load(f)
+
+        game = (project.get('game', {}) or {}).get('name') \
+            or os.path.splitext(os.path.basename(json_path))[0]
+        plays_sorted = sorted(project.get('plays', []),
+                              key=lambda p: p.get('order', 0))
+        per_angle = self._perplay_clips_by_angle(project)
+
+        # play id -> clip key (a play's number is the same across angles).
+        play_key = {}
+        for entries in per_angle.values():
+            for pid, entry in entries.items():
+                play_key.setdefault(pid, entry['key'])
+
+        # The app's reconcile re-links a saved play to its file by the NUMERIC
+        # part of `play.id` -> source clip `key`. So play ids must be
+        # `play-<clipNumber>`; the original timestamp-style ids (e.g.
+        # play-1782...-x9k) match nothing, so every play is flagged missing and
+        # its file re-imports as a fresh metadata-less play. Build an
+        # old-id -> new-id map and remap cascade references to match.
+        offset = self.config['play_number_offset']
+        id_map = {}
+        for play in project.get('plays', []):
+            num = play_key.get(play.get('id'))
+            if num is None:
+                order = play.get('order')
+                num = str(order + offset) if order is not None else None
+            if num is not None:
+                id_map[play.get('id')] = f"play-{num}"
+
+        # perPlay sources: one per angle, listing each cut clip.
+        new_sources = []
+        for src in project.get('sources', []):
+            entries = per_angle.get(src.get('angleId'), {})
+            clips_arr = []
+            for play in plays_sorted:
+                entry = entries.get(play.get('id'))
+                if not entry:
+                    continue
+                clips_arr.append({
+                    'id': str(uuid.uuid4()),
+                    'key': entry['key'],
+                    'name': entry['name'],
+                    'duration': entry['duration'],
+                    'fps': 0,
+                })
+            new_src = {k: v for k, v in src.items() if k != 'name'}
+            new_src['kind'] = 'perPlay'
+            new_src['clips'] = clips_arr
+            new_sources.append(new_src)
+
+        # angles: tag each with the folder split_snapstudio writes into.
+        new_angles = []
+        for angle in project.get('angles', []):
+            a = dict(angle)
+            label = a.get('label') or a.get('id')
+            a['folderName'] = f"{game} {label} Clips"
+            new_angles.append(a)
+
+        # plays: reassign id, zero clip timings, attach clipKey, remap cascades,
+        # keep calibration/view/etc.
+        new_plays = []
+        for play in project.get('plays', []):
+            p = dict(play)
+            old_id = play.get('id')
+            p['id'] = id_map.get(old_id, old_id)
+            for fld in ('cascadeForward', 'cascadeBackward'):
+                casc = p.get(fld)
+                if isinstance(casc, dict) and casc.get('from') in id_map:
+                    p[fld] = {**casc, 'from': id_map[casc['from']]}
+            if p.get('cascadeQuarterFrom') in id_map:
+                p['cascadeQuarterFrom'] = id_map[p['cascadeQuarterFrom']]
+            new_clips = {}
+            for angle_id, clip in (play.get('clips') or {}).items():
+                nc = dict(clip)
+                nc['startTime'] = 0
+                nc['endTime'] = 0
+                nc['clipKey'] = play_key.get(old_id, str(play.get('order', '')))
+                new_clips[angle_id] = nc
+            p['clips'] = new_clips
+            new_plays.append(p)
+
+        # annotations reference plays by `playId`; remap to the new ids.
+        new_annotations = []
+        for ann in project.get('annotations', []):
+            a = dict(ann)
+            if a.get('playId') in id_map:
+                a['playId'] = id_map[a['playId']]
+            new_annotations.append(a)
+
+        return {
+            'version': project.get('version', '2.2'),
+            'game': project.get('game', {}),
+            'angles': new_angles,
+            'sources': new_sources,
+            'plays': new_plays,
+            'annotations': new_annotations,
+            '_folderName': game,
+        }
+
+    def write_perplay_project(self, json_path: str,
+                              output_folder: Optional[str] = None,
+                              project_name: Optional[str] = None) -> str:
+        """
+        Build a perPlay project from a continuous one and write it to disk.
+
+        Written as ``project.snapstudio.json`` -- the SnapStudio app only loads
+        a project file with that exact name. Returns the path written.
+        """
+        project = self.build_perplay_project(json_path)
+
+        if not output_folder:
+            output_folder = os.path.dirname(os.path.abspath(json_path))
+        os.makedirs(output_folder, exist_ok=True)
+
+        # The app warns if `_folderName` differs from the folder the user opens,
+        # which is the folder this file is written into.
+        project['_folderName'] = os.path.basename(os.path.normpath(output_folder))
+
+        out_path = os.path.join(
+            output_folder, project_name or "project.snapstudio.json")
+
+        if os.path.abspath(out_path) == os.path.abspath(json_path):
+            raise ValueError(
+                "Refusing to overwrite the source project; choose a different "
+                "output_folder or project_name")
+
+        with open(out_path, 'w', encoding='utf-8') as f:
+            json.dump(project, f, indent=2)
+        return out_path
+
     def process_video(self, video_path: Optional[str] = None,
                       csv_path: Optional[str] = None,
                       clips_folder: Optional[str] = None,
                       output_folder: Optional[str] = None,
                       video_paths: Optional[List[str]] = None,
-                      series_folder: Optional[str] = None) -> Any:
+                      series_folder: Optional[str] = None,
+                      snapstudio_path: Optional[str] = None) -> Any:
         """
         Process a video file according to the configuration.
 
@@ -571,10 +963,15 @@ class VideoSplitter:
             output_folder: Base output folder for generated clips.
             video_paths: Ordered list of video file paths for series mode.
             series_folder: Folder with .dartclip files for series mode.
+            snapstudio_path: Path to a .snapstudio.json project file.
 
         Returns:
             Path to output folder if splitting video, or number of dartclips created.
         """
+        # -- SNAPSTUDIO PROJECT MODE --
+        if snapstudio_path:
+            return self.split_snapstudio(snapstudio_path, output_folder)
+
         # -- VIDEO SERIES MODE --
         if self.config['video_series']:
             mode = self.config['series_input_mode']

@@ -81,6 +81,32 @@ class TestExtractEvents:
             assert events[0]['Position'] == '1000'
 
 
+class TestBuildClipName:
+    def test_auto_naming(self):
+        vs = VideoSplitter({'clip_naming': 'auto'})
+        assert vs._build_clip_name({'Name': 'Play 1'}, 5) == "Play_005"
+
+    def test_metadata_naming(self):
+        vs = VideoSplitter({'clip_naming': 'metadata'})
+        event = {'Name': 'Play 7', 'ODK': 'O', 'Play Type': 'Pass'}
+        assert vs._build_clip_name(event, 7) == "Play_007_O_Pass"
+
+    def test_metadata_naming_missing_fields_become_x(self):
+        vs = VideoSplitter({'clip_naming': 'metadata'})
+        assert vs._build_clip_name({'Name': 'Play 3'}, 3) == "Play_003_X_X"
+
+    def test_metadata_naming_with_offset(self):
+        # Offset lets a 2nd-half file continue numbering past the 1st half.
+        vs = VideoSplitter({'clip_naming': 'metadata', 'play_number_offset': 69})
+        event = {'Name': 'Play 1', 'ODK': 'K', 'Play Type': 'Kick'}
+        assert vs._build_clip_name(event, 1) == "Play_070_K_Kick"
+
+    def test_offset_ignored_in_auto_mode(self):
+        # Auto mode uses the passed clip_number (start_number-based), not the offset.
+        vs = VideoSplitter({'clip_naming': 'auto', 'play_number_offset': 69})
+        assert vs._build_clip_name({'Name': 'Play 1'}, 1) == "Play_001"
+
+
 class TestBuildFfmpegCmd:
     def test_stream_copy_mode(self):
         vs = VideoSplitter({'reencode': False})

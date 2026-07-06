@@ -20,8 +20,9 @@ def splitter_main():
     print("3. Split video and create dartclip files")
     print("4. Advanced configuration")
     print("5. Split video series (multiple files)")
+    print("6. Split from SnapStudio project (.snapstudio.json)")
 
-    choice = input("Enter choice (1-5): ")
+    choice = input("Enter choice (1-6): ")
 
     if choice == '1':
         splitter = VideoSplitter({'split_video': True, 'create_dartclip': False})
@@ -67,13 +68,36 @@ def splitter_main():
             'create_dartclip': True,
             'clip_naming': clip_naming,
         })
+    elif choice == '6':
+        naming = input("Clip naming - (m)etadata or (a)uto? [m/a]: ").lower() or 'm'
+        clip_naming = 'auto' if naming == 'a' else 'metadata'
+        team = input("Your team side for O/D/K - (h)ome or (a)way? [h/a]: ").lower() or 'h'
+        team_side = 'Away' if team == 'a' else 'Home'
+        create_dc = input("Also create .dartclip sidecars? (y/n, default: n): ").lower() == 'y'
+        start_at = int(input("First play number (default: 1; e.g. 70 to continue from a previous half): ") or 1)
+
+        splitter = VideoSplitter({
+            'split_video': True,
+            'create_dartclip': create_dc,
+            'clip_naming': clip_naming,
+            'buffer': 0,  # SnapStudio endTime is explicit; no extra tail needed
+            'team_side': team_side,
+            'play_number_offset': start_at - 1,
+        })
     else:
         print("Invalid choice. Exiting.")
         return
 
     # Gather paths via dialogs based on config
     kwargs = {}
-    if splitter.config['video_series']:
+    if choice == '6':
+        json_dir, json_name = select_file(title="Select the .snapstudio.json project file")
+        if not json_dir:
+            return
+        kwargs['snapstudio_path'] = os.path.join(json_dir, json_name)
+        out = select_folder(title="Output folder (Cancel = same folder as the project)")
+        kwargs['output_folder'] = out or None
+    elif splitter.config['video_series']:
         mode = splitter.config['series_input_mode']
         if mode == 'dartclip':
             kwargs['series_folder'] = select_folder(title="Select folder with .dartclip files")
@@ -112,7 +136,14 @@ def splitter_main():
                 return
 
     result = splitter.process_video(**kwargs)
-    if result:
+    if isinstance(result, list):
+        if result:
+            print("Done! Output folders:")
+            for folder in result:
+                print(f"  {folder}")
+        else:
+            print("No clips were produced (check the project's source videos).")
+    elif result:
         print(f"Done! Output: {result}")
     else:
         print("Processing was not completed successfully.")
