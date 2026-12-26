@@ -96,6 +96,15 @@ def save_plan(plan, path):
     os.replace(path + '.part', path)
 
 
+def wheel_delta(flags):
+    """Wheel movement, positive away from the user: the signed top half of flags.
+
+    cv2.getMouseWheelDelta does this, but not every OpenCV build has it.
+    """
+    d = (flags >> 16) & 0xFFFF
+    return d - 0x10000 if d & 0x8000 else d
+
+
 def _crop(frame, crop, size):
     H, W = frame.shape[:2]
     x, y, w, h = crop
@@ -165,7 +174,7 @@ def run_review(plan, plan_path, plays, first=None, last=None):
         elif event == cv2.EVENT_LBUTTONUP:
             drag['at'] = None
         elif event == cv2.EVENT_MOUSEWHEEL:
-            review.zoom(0.94 if cv2.getMouseWheelDelta(flags) > 0 else 1 / 0.94)
+            review.zoom(0.94 if wheel_delta(flags) > 0 else 1 / 0.94)
             dirty[0] = True
 
     cv2.setMouseCallback(win, mouse)

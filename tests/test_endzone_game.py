@@ -8,7 +8,7 @@ np = pytest.importorskip('numpy')
 pytest.importorskip('cv2')
 
 from pyfootball import endzone_cut as cut  # noqa: E402
-from pyfootball.endzone_review import PlanReview, compose  # noqa: E402
+from pyfootball.endzone_review import PlanReview, compose, wheel_delta  # noqa: E402
 
 # Zoom sees x 450-850, y 90-315 of the wide picture, four times as large.
 H = [[4, 0, -1800], [0, 4, -360], [0, 0, 1]]
@@ -50,6 +50,12 @@ def test_approve_moves_to_the_next_unchecked_play_and_a_change_reopens_it():
     assert r.left == 1
     r.reset()
     assert r.current['crop'] == [0.25, 0.25, 0.5, 0.5]
+
+
+def test_wheel_direction():
+    assert wheel_delta(120 << 16) == 120
+    assert wheel_delta(-120 << 16) == -120                      # signed, as Windows sends it
+    assert wheel_delta((-120 << 16) & 0xFFFFFFFF | 1) == -120   # unsigned, a button held
 
 
 def test_window_draws():
