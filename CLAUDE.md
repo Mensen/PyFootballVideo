@@ -16,6 +16,8 @@ src/pyfootball/          # Installable Python package
   sync_angle.py          # Bidirectional sync between GoPro chapters and continuous cameras
   autocrop.py            # Auto-crop static endzone footage via motion detection (OpenCV)
   endzone.py             # Camera + crop per play from two end zone lenses on one tripod, using the SnapStudio tags
+  endzone_review.py      # Viewer to watch and correct an endzone plan (rules in PlanReview, window in run_review)
+  endzone_cut.py         # Cuts the plan from the recordings and assembles a new SnapStudio game
   concatenate.py         # Reverse workflow: join clips into single video with timing CSV
   recode.py              # Re-encode a full video file with the shared scrub-friendly settings
   encoding.py            # Shared FFmpeg codec args used by every re-encode path
@@ -81,7 +83,7 @@ GoPro files follow `GXnnSSSS.MP4` where `nn` = chapter, `SSSS` = session ID.
 ## Dependencies
 - **FFmpeg** (system, on PATH) — required for all video operations
 - **Python standard library** — csv, subprocess, xml.etree, logging, tkinter, glob, json
-- **OpenCV** (`cv2`) + NumPy — only for `autocrop.py` and `endzone.py`
+- **OpenCV** (`cv2`) + NumPy — only for `autocrop.py` and the `endzone*.py` modules
 - **PySceneDetect** — only for `scenedetect.py`
 - **pytest** — dev dependency for tests
 
