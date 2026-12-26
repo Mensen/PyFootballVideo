@@ -40,6 +40,11 @@ HALF_WIDTH_YD = 26.7
 # can zoom in for the same result. Players are a third the size in the wide
 # lens, which is allowed to go tighter so they can be seen at all.
 MIN_CROP_PX = {'zoom': 1920, 'wide': 1280}
+# Room added round the play. A viewer can zoom in on a finished clip but never
+# out, so a crop errs on the loose side. Set from a coach's review of 39 plays.
+BREATHING_ROOM = 1.2
+# A kickoff uses the whole field: the wide lens, and just over half its width.
+KICKOFF_WIDTH = 0.55 / BREATHING_ROOM
 # A player this far from everyone nearer the ball stands alone (a split
 # receiver, an official) and doesn't widen the crop.
 ALONE_YD = 6
@@ -327,7 +332,9 @@ def play_region(play, ground, ball, away_from_camera, field_length, band=10.0):
     elif kick == 'Punt':
         ahead, behind = 12, 16
     elif m.get('playType') == 'Pass':
-        ahead, behind = max((gain or 0) + 5, 14), 9
+        # Not the full gain: a deep ball is the sideline camera's to show, and
+        # reaching for it would trade the sharper lens away for the catch.
+        ahead, behind = 14, 9
     else:
         ahead, behind = max((gain or 0) + 5, 8), max(8, -(gain or 0) + 4)
     side = 0
@@ -360,19 +367,6 @@ def visible_share(box, w=PLANE_W, h=PLANE_H):
 
 def is_kickoff(play):
     return play.meta.get('playType') == 'Kick' and play.meta.get('kickType') == 'Kickoff'
-
-
-def choose_kickoff_camera(players, enough=0.65):
-    """
-    A kickoff has no formation: what counts is how many players the zoom shows.
-    The returner is on the field at the kick, so a kick towards the camera is
-    caught by the same count. Losing a few at the edges is worth it: on the same
-    ground the zoom has about three times the pixels across.
-    """
-    if not players:
-        return 'wide', 'kickoff, no players found: check'
-    seen = np.mean([0 <= (x0 + x1) / 2 <= PLANE_W and y1 <= PLANE_H for x0, _, x1, y1 in players])
-    return ('zoom' if seen >= enough else 'wide'), f'kickoff, {seen:.0%} of players in the zoom view'
 
 
 def choose_camera(play, region, core_min=0.9, whole_min=0.75):
@@ -411,12 +405,13 @@ def near_the_play(must, players, ground):
     return keep
 
 
-def frame_play(must, players, floor, w=PLANE_W, h=PLANE_H):
+def frame_play(must, players, floor, room=1.0, w=PLANE_W, h=PLANE_H):
     """
     The crop for a clip, in the chosen camera's picture.
 
-    `must` (where the play goes) and the players near it are kept whole, and the
-    crop is never narrower than `floor` (a share of the width). So the band used
+    `must` (where the play goes) and the players near it are kept whole, with
+    `room` round them, and the crop is never narrower than `floor` (a share of
+    the width). So the band used
     to FIND the play doesn't decide how much of the field is SHOWN.
     """
     box = [max(0, must[0]), max(0, must[1]), min(w, must[2]), min(h, must[3])]
@@ -424,7 +419,8 @@ def frame_play(must, players, floor, w=PLANE_W, h=PLANE_H):
         if p[2] > 0 and p[0] < w and p[3] > 0 and p[1] < h:
             box = [min(box[0], max(0, p[0])), min(box[1], max(0, p[1])),
                    max(box[2], min(w, p[2])), max(box[3], min(h, p[3]))]
-    short = floor * w - (box[2] - box[0])
+    width = max(box[2] - box[0], (box[3] - box[1]) * ASPECT)
+    short = min(w, max(floor * w, width) * room) - (box[2] - box[0])
     if short > 0:
         box[0], box[2] = box[0] - short / 2, box[2] + short / 2
         shift = max(0, -box[0]) - max(0, box[2] - w)
@@ -509,12 +505,12 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
     floors = {role: min(1.0, MIN_CROP_PX[role] / recorded[role]) for role in ('wide', 'zoom')}
     back = np.linalg.inv(H)
 
-    def crop_for(camera, must, people, moved):
+    def crop_for(camera, must, people, moved, floor=0.0):
         if camera == 'zoom':
             boxes = [tuple(np.array(b) + [*moved, *moved]) for b in (must, *people)]
         else:
             boxes = [_through(back, b) for b in (must, *people)]
-        return _fraction(frame_play(boxes[0], boxes[1:], floors[camera]))
+        return _fraction(frame_play(boxes[0], boxes[1:], max(floor, floors[camera]), BREATHING_ROOM))
 
     out, suspects = [], {}
     for p in plays:
@@ -524,10 +520,12 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
         row = dict(play=p.number, away_from_camera=away, gain=tagged_gain(p, L))
         people = players_on_field(found[p.number][2], ground, mid, pad, L) if p.number in found else []
         if is_kickoff(p) or p.number not in found:
-            camera, reason = choose_kickoff_camera(people)
-            must = _union(people) if people else (0, 0, PLANE_W, PLANE_H)
-            row.update(camera=camera, reason=reason if p.number in found else 'ball not found: check',
-                       crop=crop_for(camera, must, people, shift[p.number]))
+            # The middle of the field, so officials and benches can't pull it aside.
+            rows = [float(ground.row(d)) for d in (0, L * 0.5)]
+            xs = [ground.along(ground.vanish_x + mid * ground.scale(rows[0]), rows[0], r) for r in rows]
+            must = (min(xs) - 40, rows[0] - 2.4 * float(ground.scale(rows[0])), max(xs) + 40, rows[1])
+            row.update(camera='wide', reason='kickoff' if p.number in found else 'ball not found: check',
+                       crop=crop_for('wide', must, people, shift[p.number], KICKOFF_WIDTH))
             out.append(row)
             continue
         x, y, _ = found[p.number]

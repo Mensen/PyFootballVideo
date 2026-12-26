@@ -71,11 +71,16 @@ def test_long_gain_toward_the_camera_needs_the_wide_lens():
     assert ez.choose_camera(long, ez.play_region(long, GROUND, ball, True, 90))[0] == 'zoom'
 
 
-def test_kickoff_camera_follows_the_players():
-    inside = [(x, 200, x + 30, 260) for x in range(100, 1500, 100)]
-    assert ez.choose_kickoff_camera(inside)[0] == 'zoom'
-    near = [(x, 1100, x + 90, 1300) for x in range(100, 1500, 120)]
-    assert ez.choose_kickoff_camera(inside + near)[0] == 'wide'
+def test_deep_pass_keeps_the_sharper_lens_a_long_run_does_not():
+    ball = (1000, float(GROUND.row(30)))
+    for kind, lens in (('Pass', 'zoom'), ('Run', 'wide')):
+        p = play(playType=kind, yardsGained=45)
+        assert ez.choose_camera(p, ez.play_region(p, GROUND, ball, False, 90))[0] == lens
+
+
+def test_room_is_added_round_the_play_up_to_the_whole_frame():
+    assert ez.frame_play((400, 300, 1200, 400), [], 0.1, room=1.2)[2] == pytest.approx(960, abs=1)
+    assert ez.frame_play((100, 300, 1500, 400), [], 0.1, room=1.5)[2] == 1600
 
 
 def test_crop_is_never_tighter_than_the_floor():

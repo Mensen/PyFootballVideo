@@ -35,12 +35,16 @@ where the ball is at the snap.
   ball. The crop then holds the ground the play covers and the players connected
   to it; someone more than 6 yards from everyone nearer the ball (a split
   receiver, an official) doesn't widen it.
-- **No tighter than is useful.** A crop keeps at least 1920 recorded pixels in the
-  zoom lens and 1280 in the wide one. Tighter than that only loses picture that a
-  viewer could zoom into anyway.
+- **Loose rather than tight.** A viewer can zoom in on a clip but never out, so
+  every crop gets 20% more width than the play needs, and keeps at least 1920
+  recorded pixels in the zoom lens and 1280 in the wide one before that.
 - **The zoom lens wins** when it holds 90% of the formation and 75% of the play.
-  On a kickoff it needs 65% of the players at the kick. The bar is below 100%
-  because the zoom has about three times the pixels on the same ground.
+  The bar is below 100% because the zoom has about three times the pixels on the
+  same ground. A deep pass doesn't count against it: the sideline shows the catch.
+- **Kickoffs stay wide**: the wide lens, at just over half its width.
+
+These defaults were set against one coach's review of a quarter (39 plays, 23
+changed): the lens agreed on all 23, and the crops held 9/10 of what was kept.
 - **Crops are fractions of the frame**, so they apply to the cut clips and to
   the original recordings.
 - **Suspect tags** are reported: a yard line more than 7 yards from where the
