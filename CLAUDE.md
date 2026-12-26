@@ -15,6 +15,7 @@ src/pyfootball/          # Installable Python package
   dartclip.py            # Dartfish .dartclip XML generation
   sync_angle.py          # Bidirectional sync between GoPro chapters and continuous cameras
   autocrop.py            # Auto-crop static endzone footage via motion detection (OpenCV)
+  endzone.py             # Camera + crop per play from two end zone lenses on one tripod, using the SnapStudio tags
   concatenate.py         # Reverse workflow: join clips into single video with timing CSV
   recode.py              # Re-encode a full video file with the shared scrub-friendly settings
   encoding.py            # Shared FFmpeg codec args used by every re-encode path
@@ -80,7 +81,7 @@ GoPro files follow `GXnnSSSS.MP4` where `nn` = chapter, `SSSS` = session ID.
 ## Dependencies
 - **FFmpeg** (system, on PATH) — required for all video operations
 - **Python standard library** — csv, subprocess, xml.etree, logging, tkinter, glob, json
-- **OpenCV** (`cv2`) + NumPy — only for `autocrop.py`
+- **OpenCV** (`cv2`) + NumPy — only for `autocrop.py` and `endzone.py`
 - **PySceneDetect** — only for `scenedetect.py`
 - **pytest** — dev dependency for tests
 
