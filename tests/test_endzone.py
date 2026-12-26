@@ -71,9 +71,29 @@ def test_long_gain_toward_the_camera_needs_the_wide_lens():
     assert ez.choose_camera(long, ez.play_region(long, GROUND, ball, True, 90))[0] == 'zoom'
 
 
-def test_kickoff_is_wide():
-    k = play(playType='Kick', kickType='Kickoff')
-    assert ez.choose_camera(k, None)[0] == 'wide'
+def test_kickoff_camera_follows_the_players():
+    inside = [(x, 200, x + 30, 260) for x in range(100, 1500, 100)]
+    assert ez.choose_kickoff_camera(inside)[0] == 'zoom'
+    near = [(x, 1100, x + 90, 1300) for x in range(100, 1500, 120)]
+    assert ez.choose_kickoff_camera(inside + near)[0] == 'wide'
+
+
+def test_crop_is_never_tighter_than_the_floor():
+    assert ez.frame_play((700, 300, 900, 400), [], 0.5)[2] == pytest.approx(800, abs=1)
+
+
+def test_players_near_the_play_widen_the_crop_a_lone_receiver_does_not():
+    must = (700, 300, 900, 400)
+    slot, lone = (950, 330, 980, 390), (1450, 330, 1480, 390)
+    near = ez.near_the_play(must, [lone, slot], GROUND)
+    assert near == [slot]
+    x, _, w, _ = ez.frame_play(must, near, 0.1)
+    assert x + w >= 980 and x + w < 1450
+
+
+def test_the_play_itself_is_always_whole():
+    x, y, w, h = ez.frame_play((100, 100, 1400, 800), [], 0.5)
+    assert x <= 100 and x + w >= 1400 and y <= 100 and y + h >= 800
 
 
 @pytest.mark.parametrize('box', [(100, 200, 500, 300), (-50, 100, 1700, 950), (1500, 10, 1590, 400)])

@@ -30,9 +30,19 @@ import numpy as np
 logger = logging.getLogger('pyfootball.endzone')
 
 PLANE_W, PLANE_H = 1600, 900
+CANVAS_H = 1800           # the plane goes on below the zoom picture, for play near the camera
 ASPECT = 16 / 9
 PLAYER_YD = 1.95          # helmeted player, crouch ignored (upright blobs only)
 END_ZONE_YD = 10
+HALF_WIDTH_YD = 26.7
+# How tight a crop may be, in recorded pixels. A finished clip is at most 1920
+# wide, so cropping the zoom lens below that only throws picture away: a viewer
+# can zoom in for the same result. Players are a third the size in the wide
+# lens, which is allowed to go tighter so they can be seen at all.
+MIN_CROP_PX = {'zoom': 1920, 'wide': 1280}
+# A player this far from everyone nearer the ball stands alone (a split
+# receiver, an official) and doesn't widen the crop.
+ALONE_YD = 6
 SNAP_LANE_YD = 13         # hash marks (6.7 either side) plus half a formation
 WORST_LOSS_YD = -20       # a bigger loss is a flag or a wrong tag, not where the play went
 TAG_SUSPECT_YD = 7        # further off the fitted curve than this = check the tag
@@ -70,6 +80,18 @@ def load_plays(project_path, wide_angle, zoom_angle):
             nxt = ordered[i + 1]['metadata'] if i + 1 < len(ordered) else {}
             plays.append(Play(p['order'], p['metadata'], clips, nxt))
     return plays, project['game'].get('fieldLength') or 100
+
+
+def camera_info(project_path, wide_angle, zoom_angle):
+    """Each camera's name in the game, and how many pixels wide it recorded."""
+    with open(project_path, encoding='utf-8') as f:
+        project = json.load(f)
+    names, widths = {}, {}
+    for role, angle in (('wide', wide_angle), ('zoom', zoom_angle)):
+        names[role] = next(a['label'] for a in project['angles'] if a['id'] == angle)
+        widths[role] = max((s.get('width') or 0 for s in project['sources']
+                            if s['kind'] == 'continuous' and s['angleId'] == angle), default=0) or 3840
+    return names, widths
 
 
 def yards_to_goal(yard_line, field_length):
@@ -336,10 +358,25 @@ def visible_share(box, w=PLANE_W, h=PLANE_H):
     return seen / max(1e-6, (x1 - x0) * (y1 - y0))
 
 
-def choose_camera(play, region, core_min=0.97, whole_min=0.8):
+def is_kickoff(play):
+    return play.meta.get('playType') == 'Kick' and play.meta.get('kickType') == 'Kickoff'
+
+
+def choose_kickoff_camera(players, enough=0.65):
+    """
+    A kickoff has no formation: what counts is how many players the zoom shows.
+    The returner is on the field at the kick, so a kick towards the camera is
+    caught by the same count. Losing a few at the edges is worth it: on the same
+    ground the zoom has about three times the pixels across.
+    """
+    if not players:
+        return 'wide', 'kickoff, no players found: check'
+    seen = np.mean([0 <= (x0 + x1) / 2 <= PLANE_W and y1 <= PLANE_H for x0, _, x1, y1 in players])
+    return ('zoom' if seen >= enough else 'wide'), f'kickoff, {seen:.0%} of players in the zoom view'
+
+
+def choose_camera(play, region, core_min=0.9, whole_min=0.75):
     """The zoom lens whenever it holds the formation and most of the play."""
-    if play.meta.get('kickType') == 'Kickoff' and play.meta.get('playType') == 'Kick':
-        return 'wide', 'kickoff'
     core, whole = visible_share(region.start), visible_share(region.whole)
     if core < core_min:
         return 'wide', f'formation leaves the zoom view ({core:.0%} in)'
@@ -363,6 +400,38 @@ def fit_crop(box, margin=0.0, w=PLANE_W, h=PLANE_H):
             round(float(bw), 1), round(float(bh), 1))
 
 
+def near_the_play(must, players, ground):
+    """The players connected to the action: walking outward, stop at the first wide gap."""
+    keep, x0, x1 = [], must[0], must[2]
+    for p in sorted(players, key=lambda p: max(must[0] - p[2], p[0] - must[2], 0)):
+        gap = max(x0 - p[2], p[0] - x1, 0) / max(1e-6, float(ground.scale(p[3])))
+        if gap <= ALONE_YD:
+            keep.append(p)
+            x0, x1 = min(x0, p[0]), max(x1, p[2])
+    return keep
+
+
+def frame_play(must, players, floor, w=PLANE_W, h=PLANE_H):
+    """
+    The crop for a clip, in the chosen camera's picture.
+
+    `must` (where the play goes) and the players near it are kept whole, and the
+    crop is never narrower than `floor` (a share of the width). So the band used
+    to FIND the play doesn't decide how much of the field is SHOWN.
+    """
+    box = [max(0, must[0]), max(0, must[1]), min(w, must[2]), min(h, must[3])]
+    for p in players:
+        if p[2] > 0 and p[0] < w and p[3] > 0 and p[1] < h:
+            box = [min(box[0], max(0, p[0])), min(box[1], max(0, p[1])),
+                   max(box[2], min(w, p[2])), max(box[3], min(h, p[3]))]
+    short = floor * w - (box[2] - box[0])
+    if short > 0:
+        box[0], box[2] = box[0] - short / 2, box[2] + short / 2
+        shift = max(0, -box[0]) - max(0, box[2] - w)
+        box[0], box[2] = box[0] + shift, box[2] + shift
+    return fit_crop(box, w=w, h=h)
+
+
 # -- The whole game --------------------------------------------------------------
 
 def plan_game(project_path, wide_angle, zoom_angle, workers=10):
@@ -374,6 +443,7 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
     apply to the cut clips and to the original recordings alike.
     """
     plays, L = load_plays(project_path, wide_angle, zoom_angle)
+    names, recorded = camera_info(project_path, wide_angle, zoom_angle)
     if len(plays) < 10:
         raise ValueError('Too few plays with both end zone cameras.')
     with ProcessPoolExecutor(workers) as ex:
@@ -391,16 +461,16 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
     # The wide view drawn on the plane, padded, so one search covers both lenses.
     pad = PLANE_W // 2
     T = np.array([[1, 0, pad], [0, 1, 0], [0, 0, 1.0]])
-    size = (PLANE_W + 2 * pad, PLANE_H)
+    size = (PLANE_W + 2 * pad, CANVAS_H)
     for p in plays:
         dx, dy = shift[p.number]
         z = cv2.warpAffine(not_grass(frames[p.number]['zoom']), np.float32([[1, 0, pad - dx], [0, 1, -dy]]), size,
                            flags=cv2.INTER_NEAREST)
         w = cv2.warpPerspective(not_grass(frames[p.number]['wide']), T @ H, size, flags=cv2.INTER_NEAREST)
-        z[:, :pad], z[:, pad + PLANE_W:] = w[:, :pad], w[:, pad + PLANE_W:]
+        z[:, :pad], z[:, pad + PLANE_W:], z[PLANE_H:] = w[:, :pad], w[:, pad + PLANE_W:], w[PLANE_H:]
         masks[p.number] = z
     marks = fixed_marks(list(masks.values()))
-    far_row = _far_edge(marks[:, pad:pad + PLANE_W])
+    far_row = _far_edge(marks[:PLANE_H, pad:pad + PLANE_W])
 
     found = {}
     for p in plays:
@@ -411,7 +481,7 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
         if g:
             found[p.number] = (g[0] - pad, g[1], m)
     usable = [p for p in plays if p.number in found and p.meta.get('yardLine') is not None
-              and p.meta.get('kickType') != 'Kickoff']
+              and not is_kickoff(p)]
 
     def fit():
         g, direction = fit_ground([(p.meta.get('quarter'), yards_to_goal(p.meta['yardLine'], L),
@@ -426,8 +496,8 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
     ground, home_far = fit()
     for _ in range(3):
         mid = float(np.median([ground.across(found[p.number][0], found[p.number][1]) for p in usable]))
-        lane = _lane(ground, mid, size, pad)
-        per_yard = 1 / np.maximum(ground.scale(np.arange(PLANE_H, dtype=float)), 5) ** 2
+        lane = _lane(ground, mid, size, pad, L)
+        per_yard = 1 / np.maximum(ground.scale(np.arange(CANVAS_H, dtype=float)), 5) ** 2
         for p in plays:
             if p.number in found:
                 m = found[p.number][2]
@@ -436,15 +506,28 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
                     found[p.number] = (g[0] - pad, g[1], m)
         ground, home_far = fit()
 
+    floors = {role: min(1.0, MIN_CROP_PX[role] / recorded[role]) for role in ('wide', 'zoom')}
+    back = np.linalg.inv(H)
+
+    def crop_for(camera, must, people, moved):
+        if camera == 'zoom':
+            boxes = [tuple(np.array(b) + [*moved, *moved]) for b in (must, *people)]
+        else:
+            boxes = [_through(back, b) for b in (must, *people)]
+        return _fraction(frame_play(boxes[0], boxes[1:], floors[camera]))
+
     out, suspects = [], {}
     for p in plays:
         if (p.meta.get('yardsGained') or 0) < WORST_LOSS_YD:
             suspects[p.number] = f"gain of {p.meta['yardsGained']}"
         away = (p.meta.get('possession') == 'Home') == home_far.get(p.meta.get('quarter'), True)
         row = dict(play=p.number, away_from_camera=away, gain=tagged_gain(p, L))
-        if p.meta.get('kickType') == 'Kickoff' and p.meta.get('playType') == 'Kick' or p.number not in found:
-            crop = _kickoff_crop(ground, H, L)
-            row.update(camera='wide', reason='kickoff' if p.number in found else 'ball not found: check', crop=crop)
+        people = players_on_field(found[p.number][2], ground, mid, pad, L) if p.number in found else []
+        if is_kickoff(p) or p.number not in found:
+            camera, reason = choose_kickoff_camera(people)
+            must = _union(people) if people else (0, 0, PLANE_W, PLANE_H)
+            row.update(camera=camera, reason=reason if p.number in found else 'ball not found: check',
+                       crop=crop_for(camera, must, people, shift[p.number]))
             out.append(row)
             continue
         x, y, _ = found[p.number]
@@ -457,18 +540,10 @@ def plan_game(project_path, wide_angle, zoom_angle, workers=10):
                 suspects[p.number] = f'yard line says {tag:.0f} yd from the far goal, film shows about {seen:.0f}'
         region = play_region(p, ground, (x, y), away, L)
         camera, reason = choose_camera(p, region)
-        dx, dy = shift[p.number]
-        if camera == 'zoom':
-            box = tuple(np.array(region.whole) + [dx, dy, dx, dy])
-        else:
-            x0, y0, x1, y1 = region.whole
-            c = cv2.perspectiveTransform(np.float32([[[x0, y0]], [[x1, y0]], [[x1, y1]], [[x0, y1]]]),
-                                         np.linalg.inv(H))[:, 0]
-            box = (*c.min(0), *c.max(0))
-        crop = fit_crop(box, margin=12 if camera == 'zoom' else 6)
-        row.update(camera=camera, reason=reason, crop=_fraction(crop), ball=[int(x), int(y)])
+        row.update(camera=camera, reason=reason, crop=crop_for(camera, region.whole, near_the_play(region.whole, people, ground), shift[p.number]),
+                   ball=[int(x), int(y)])
         out.append(row)
-    return {'plays': out, 'suspects': suspects, 'link': {'H': H.tolist(), 'median_error_px': err, 'matches': n},
+    return {'plays': out, 'suspects': suspects, 'cameras': names, 'link': {'H': H.tolist(), 'median_error_px': err, 'matches': n},
             'ground': vars(ground), 'home_attacks_far_goal': home_far}
 
 
@@ -484,13 +559,14 @@ def _far_edge(marks):
     return int(solid.max()) if len(solid) else 0
 
 
-def _lane(ground, mid, size, pad, half=SNAP_LANE_YD):
+def _lane(ground, mid, size, pad, field_length, half=SNAP_LANE_YD):
     """Mask of the ground within `half` yards of the middle of the field."""
     w, h = size
     rows = np.arange(h, dtype=float)[:, None]
     scale = np.maximum(ground.scale(rows), 1e-6)
     yards = (np.arange(w)[None, :] - pad - ground.vanish_x) / scale
-    return ((np.abs(yards - mid) <= half) & (rows > ground.horizon + 5)).astype(np.uint8)
+    near = ground.row(field_length + 3)
+    return ((np.abs(yards - mid) <= half) & (rows > ground.horizon + 5) & (rows < near)).astype(np.uint8)
 
 
 def _upright(found):
@@ -501,11 +577,26 @@ def _upright(found):
     return blobs
 
 
-def _kickoff_crop(ground, H, field_length):
-    """The whole width from the kicker to the return, in the wide camera."""
-    rows = [float(ground.row(d)) for d in (0, field_length * 0.45)]
-    s = [float(ground.scale(r)) for r in rows]
-    mid = [ground.along(PLANE_W / 2, rows[0], r) for r in rows]
-    x0, x1 = min(m - 22 * k for m, k in zip(mid, s)), max(m + 22 * k for m, k in zip(mid, s))
-    c = cv2.perspectiveTransform(np.float32([[[x0, rows[0] - 2.4 * s[0]]], [[x1, rows[1]]]]), np.linalg.inv(H))[:, 0]
-    return _fraction(fit_crop((*c.min(0), *c.max(0)), margin=6))
+def players_on_field(mask, ground, mid, pad, field_length):
+    """
+    Boxes, on the plane, of everyone between the sidelines. A shadow or a bench
+    is far taller or wider than people are at that distance, and is left out.
+    """
+    n, _, st, _ = cv2.connectedComponentsWithStats(mask)
+    out = []
+    for x, y, w, h, a in st[1:n]:
+        foot = y + h
+        if foot <= ground.horizon + 5:
+            continue
+        s = float(ground.scale(foot))
+        side = ground.across(x - pad + w / 2, foot) - mid
+        if 0.8 <= h / s <= 3.5 and 0.2 <= w / s <= 12 and abs(side) <= HALF_WIDTH_YD - 1 \
+                and -END_ZONE_YD <= ground.dist(foot) <= field_length + 3:
+            out.append((float(x - pad), float(y), float(x - pad + w), float(foot)))
+    return out
+
+
+def _through(H, box):
+    x0, y0, x1, y1 = box
+    c = cv2.perspectiveTransform(np.float32([[[x0, y0]], [[x1, y0]], [[x1, y1]], [[x0, y1]]]), H)[:, 0]
+    return (*map(float, c.min(0)), *map(float, c.max(0)))

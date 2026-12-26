@@ -10,7 +10,8 @@ python scripts/endzone_game.py build  <settings.json>   # cut, and assemble a ne
 ```
 
 The script's docstring shows the settings file. `build` works before or after a
-review; run again, it cuts only the clips whose camera or crop changed.
+review; run again, it cuts only the clips whose camera or crop changed. `plan`
+can be run again too: plays you approved or changed keep your choice.
 
 `autocrop.py` finds the action from motion alone. That fails on film where the
 turf shimmers (phone sharpening), a shadow crosses the field, or wind moves the
@@ -30,8 +31,16 @@ where the ball is at the snap.
   lane 13 yards either side of the middle, measured from the plays themselves.
 - **Crowds are weighed in square yards.** In pixels, one official near the
   camera outweighs a formation at the far end.
-- **The zoom lens wins** when it holds 97% of the formation and 80% of the play.
-  Kickoffs always use the wide lens.
+- **Finding the play and framing it are separate.** The lane above only finds the
+  ball. The crop then holds the ground the play covers and the players connected
+  to it; someone more than 6 yards from everyone nearer the ball (a split
+  receiver, an official) doesn't widen it.
+- **No tighter than is useful.** A crop keeps at least 1920 recorded pixels in the
+  zoom lens and 1280 in the wide one. Tighter than that only loses picture that a
+  viewer could zoom into anyway.
+- **The zoom lens wins** when it holds 90% of the formation and 75% of the play.
+  On a kickoff it needs 65% of the players at the kick. The bar is below 100%
+  because the zoom has about three times the pixels on the same ground.
 - **Crops are fractions of the frame**, so they apply to the cut clips and to
   the original recordings.
 - **Suspect tags** are reported: a yard line more than 7 yards from where the

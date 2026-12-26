@@ -4,7 +4,9 @@
     python scripts/endzone_game.py review  <settings.json>
     python scripts/endzone_game.py build   <settings.json>
 
-`build` can run before or after a review; run again, it cuts only what changed.
+`plan` can be run again: plays you approved or changed keep your choice. Close the
+review window first. `build` can run before or after a review, and run again it
+cuts only what changed.
 Settings (paths are relative to the settings file):
 
     {"project": "...\\project.snapstudio.json", "wide": "ez1", "zoom": "ez2", "sideline": "sideline",
@@ -20,7 +22,7 @@ import sys
 
 from pyfootball.endzone import load_plays, plan_game
 from pyfootball.endzone_cut import build_game
-from pyfootball.endzone_review import run_review, save_plan
+from pyfootball.endzone_review import merge_plans, run_review, save_plan
 
 
 def main():
@@ -34,9 +36,11 @@ def main():
     project, plan_path, out = (os.path.join(here, s[k]) for k in ('project', 'plan', 'out'))
 
     if step == 'plan':
-        if os.path.exists(plan_path):
-            sys.exit(f'{plan_path} exists and may hold a review. Move it away to plan again.')
         plan = plan_game(project, s['wide'], s['zoom'])
+        if os.path.exists(plan_path):
+            with open(plan_path, encoding='utf-8') as f:
+                plan, kept = merge_plans(json.load(f), plan)
+            print(f'Kept your review of plays {kept}' if kept else 'No reviewed plays to keep')
         save_plan(plan, plan_path)
         for play, why in plan['suspects'].items():
             print(f'check the tags on play {play}: {why}')

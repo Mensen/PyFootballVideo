@@ -28,6 +28,7 @@ class PlanReview:
     def __init__(self, plan, first=None, last=None):
         self.plan = plan
         self.H = np.array(plan['link']['H'], float)
+        self.names = plan.get('cameras') or {'wide': 'Wide', 'zoom': 'Zoom'}
         self.plays = [p for p in plan['plays'] if (first or 0) <= p['play'] <= (last or 10 ** 6)]
         for p in self.plays:
             p.setdefault('planned', {'camera': p['camera'], 'crop': list(p['crop'])})
@@ -90,6 +91,16 @@ class PlanReview:
         self._set(self.current['planned']['crop'], self.current['planned']['camera'])
 
 
+def merge_plans(old, new):
+    """A new plan that keeps every play the coach approved or changed. Returns (plan, kept)."""
+    kept = {}
+    for p in old['plays']:
+        planned = p.get('planned')
+        if p.get('approved') or planned and (planned['camera'] != p['camera'] or planned['crop'] != p['crop']):
+            kept[p['play']] = p
+    return {**new, 'plays': [kept.get(p['play'], p) for p in new['plays']]}, sorted(kept)
+
+
 def save_plan(plan, path):
     with open(path + '.part', 'w', encoding='utf-8') as f:
         json.dump(plan, f, indent=1)
@@ -125,7 +136,7 @@ def compose(review, frame, stills, describe=''):
         y0 = 30 + k * (SIDE_H + 40)
         on = role == p['camera']
         src = frame if on else stills.get(role)
-        _text(out, f"{role.upper()}{'  - selected' if on else '  - press ' + role[0].upper()}", (VIEW_W + 10, y0 - 8),
+        _text(out, f"{review.names[role]} ({role}){'  - selected' if on else '  - press ' + role[0].upper()}", (VIEW_W + 10, y0 - 8),
               (90, 220, 90) if on else (170, 170, 170))
         if src is None:
             continue
